@@ -1,0 +1,59 @@
+/* Stylesheet for stage1_list.py
+ * Run `textual run --dev my_work/stage1_list.py` to live-reload CSS edits.
+ */
+
+/* Stack Header, #filter-bar, #workspace, #debug-log, and Footer vertically. */
+Screen {
+    layout: vertical;
+}
+
+/* Top horizontal filter bar holding the name search Input and type Select. */
+#filter-bar {
+    height: auto;        /* Shrink tightly around the Input and Select widgets */
+    padding: 1 2 0 2;    /* Align left/right margins with #workspace */
+}
+
+#filter-input {
+    width: 2fr;          /* Take 2/3 of #filter-bar's width (2fr vs 1fr) */
+}
+
+/* Shared style for filter dropdowns sitting beside #filter-input.
+ * The leading "." is a CSS class selector: it matches ANY widget given
+ * `classes="filter-select"` (unlike "#", which targets one unique `id`).
+ */
+.filter-select {
+    width: 1fr;          /* Take 1/3 of #filter-bar's width */
+    margin-right: 1;
+}
+
+/* Main content area between Header and Footer. */
+#workspace {
+    layout: horizontal;
+    height: 1fr;        /* Fill all remaining vertical space */
+    padding: 1 2;       /* 1 cell top/bottom, 2 cells left/right */
+}
+
+/* Selectable list displaying every dictionary item (left half). */
+#record-list {
+    width: 1fr;             /* Split #workspace 50/50 with #detail-view */
+    height: 1fr;            /* Expand to fill the workspace height */
+    margin-right: 1;        /* Small gap between left and right panes */
+    border: round $accent;  /* Rounded border with border_title support */
+}
+
+/* Scrollable JSON detail pane (right half). */
+#detail-view {
+    height: 1fr;
+    width: 2fr;
+    padding: 0 1;           /* Inner breathing room around the JSON text */
+    border: round $accent;  /* Match #record-list border styling */
+}
+
+/* Scrollable debug message bar pinned near the bottom above Footer. */
+#debug-log {
+    height: 6;               /* Compact fixed height; scrolls automatically */
+    margin: 0 2 1 2;         /* Match #workspace left/right alignment */
+    padding: 0 1;            /* Small inner horizontal breathing room */
+    border: round $panel;    /* Subtle rounded border with "Debug" title */
+    background: $surface;    /* Slightly distinct background for log lines */
+}
