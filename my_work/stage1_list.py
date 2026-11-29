@@ -210,6 +210,7 @@ class WarframeModSearchApp(App[None]):
         # Call `self.debug("...")` anywhere in the app to print messages here.
         debug_log = RichLog(markup=True, highlight=True, id="debug-log")
         debug_log.border_title = "Debug"
+        debug_log.display = False
         yield debug_log
 
         yield Footer()
@@ -257,7 +258,9 @@ class WarframeModSearchApp(App[None]):
             name = name[: col_width - 2] + "…"
 
         label = Text()
+        # Create name column with a width of col_width that is left aligned.
         label.append(f"{name:<{col_width}}")
+        # Create type column that is left aligned and styled with dim.S
         label.append(mod_type, style="dim")
         return label
 
@@ -275,14 +278,22 @@ class WarframeModSearchApp(App[None]):
         """
         # Collect unique, non-empty string values for `field` across all records,
         # then sort them alphabetically so the dropdown is easy to scan.
-        values = sorted(
-            {
-                text
-                for rec in self._records
-                if (raw := rec.get(field)) is not None and (text := str(raw).strip())
-            }
-        )
-        return [(all_label, "ALL"), *((value, value) for value in values)]
+        unique_values: set[str] = set()
+        for rec in self._records:
+            raw = rec.get(field)
+            if raw is None:
+                continue
+            text = str(raw).strip()
+            if text:
+                unique_values.add(text)
+
+        values = sorted(unique_values)
+        # Textual's `Select` expects a list of `(display_label, option_value)`
+        # 2-tuples. Start with the catch-all option, then append each value.
+        options: list[tuple[str, str]] = [(all_label, "ALL")]
+        for value in values:
+            options.append((value, value))
+        return options
 
     def debug(self, message: object) -> None:
         """Write a timestamped debug message to the bottom ``#debug-log`` bar.
