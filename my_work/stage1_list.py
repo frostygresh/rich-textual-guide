@@ -138,6 +138,7 @@ class WarframeModSearchApp(App[None]):
         """
         if not initial_records:
             raise ValueError("initial_records must contain at least one dictionary.")
+        # Run the parent class initializer. Textual needs it to initialize itself.
         super().__init__()
         # create a copy of the initial records so we don't modify the original
         self._records: list[FormRecord] = [dict(rec) for rec in initial_records]
@@ -193,6 +194,7 @@ class WarframeModSearchApp(App[None]):
             # Right column: stacks `#selected-view` (shown only when 1+ mods are
             # checked) directly above `#detail-view` (the highlighted mod).
             with Vertical(id="right-pane"):
+                # This is the scrollable area for the selected mods.
                 selected_view = VerticalScroll(id="selected-view")
                 selected_view.border_title = "Selected Mods"
                 with selected_view:
