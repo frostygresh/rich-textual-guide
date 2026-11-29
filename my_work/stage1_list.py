@@ -27,8 +27,9 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import requests
-from rich.console import Group
+from rich.console import Group, RenderableType
 from rich.json import JSON
+from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 from textual import on
@@ -45,10 +46,41 @@ from textual.widgets import (
     Static,
 )
 
-# Matches optional leading sign, integer/float, optional '%', and the stat label
-STAT_REGEX = re.compile(r"^([+-]?\d+(?:\.\d+)?)(%?)\s+(.*)$")
-# Matches Warframe icon/formatting tags like <DT_FIRE> or <LOWER_IS_BETTER>
-TAG_REGEX = re.compile(r"<[^>]+>")
+# Splits raw WFCD stat strings on literal "\n", real newlines, or <LINE_SEPARATOR>.
+SPLIT_LINE_REGEX = re.compile(r"(?:\\n|\n)+")
+# Matches leading multiplier/value + optional unit + stat label
+# (e.g., "+15% Damage", "+5m Loot Radar", "+2.5s Combo Duration", "x1.1 Damage to Grineer").
+STAT_REGEX = re.compile(
+    r"^(x)?([+-]?\d+(?:\.\d+)?)(%|m|s|x|/s)?\s+(.*)$",
+    re.IGNORECASE,
+)
+# Matches Warframe icon/formatting tags like <DT_FIRE_COLOR> or <LOWER_IS_BETTER>.
+TAG_REGEX = re.compile(r"<([^>]+)>")
+# Matches standalone numeric tokens (with optional sign/unit) inside descriptive text
+# so multi-rank descriptions can be grouped under one normalized template.
+EMBEDDED_NUM_REGEX = re.compile(
+    r"(?<!\w)[+-]?x?\d+(?:\.\d+)?(?:%|m|s|x|/s)?",
+    re.IGNORECASE,
+)
+
+# Maps Warframe elemental/damage tags to Rich display styles for the detail panel.
+TAG_STYLES: dict[str, str] = {
+    "DT_FIRE_COLOR": "orange1",
+    "DT_FREEZE_COLOR": "cyan",
+    "DT_ELECTRICITY_COLOR": "bright_magenta",
+    "DT_POISON_COLOR": "green",
+    "DT_CORROSIVE_COLOR": "chartreuse2",
+    "DT_VIRAL_COLOR": "magenta",
+    "DT_RADIATION_COLOR": "yellow",
+    "DT_MAGNETIC_COLOR": "dodger_blue1",
+    "DT_EXPLOSION_COLOR": "red1",
+    "DT_GAS_COLOR": "spring_green3",
+    "DT_SLASH_COLOR": "indian_red1",
+    "DT_IMPACT_COLOR": "steel_blue1",
+    "DT_PUNCTURE_COLOR": "khaki1",
+    "DT_SENTIENT": "bright_cyan",
+    "DT_RADIANT_COLOR": "bright_yellow",
+}
 
 # Type aliases for the scalar values and dictionary records in our list.
 # These just make the code easier to read and understand.
@@ -269,7 +301,7 @@ class WarframeModSearchApp(App[None]):
         return [self._records[i] for i in sorted(self._selected_indices)]
 
     def _show_detail(self, record_idx: int | None) -> None:
-        """Render the highlighted record's data as syntax-highlighted JSON.
+        """Render the highlighted record's metadata and parsed rank stats.
 
         Args:
             record_idx: Index into ``self._records`` for the item to display,
@@ -290,11 +322,174 @@ class WarframeModSearchApp(App[None]):
         name = record.get("name") or f"Record {record_idx + 1}"
         detail_view.border_title = f"Details — {name}"
         general_info = self.show_general_info(record)
-        stats_table = parse_level_stats(record.get("levelStats"))
-        detail_json.update(Group(general_info, "", JSON.from_data(stats_table)))
+        parsed_stats = parse_level_stats(record.get("levelStats"))
+        selected_summary = self.build_selected_mods_view(self.selected_records)
+        detail_json.update(
+            Group(
+                selected_summary,
+                "",
+                general_info,
+                "",
+                JSON.from_data(parsed_stats),
+            )
+        )
         detail_view.scroll_home(animate=False)
 
+    def build_selected_mods_view(
+        self, selected_mods: list[FormRecord]
+    ) -> RenderableType:
+        """Build a Rich renderable summarizing the currently selected mods.
+
+        Displays the names of all checked mods along with a deduplicated summary
+        of the stat names affected by the combination (highlighting when
+        multiple selected mods affect the same stat).
+
+        Args:
+            selected_mods: List of checked mod dictionaries from
+                ``self.selected_records``.
+
+        Returns:
+            A Rich renderable displaying the selected mod names and affected
+            stat names, or a dimmed ``None`` placeholder when no mods are
+            selected.
+        """
+        if not selected_mods:
+            return Text.assemble(("Selected Mods: ", "bold"), ("None", "dim"))
+
+        selected_names = [str(mod.get("name") or "Unnamed") for mod in selected_mods]
+        selected_line = Text.assemble(
+            ("Selected Mods: ", "bold"),
+            (", ".join(selected_names), "cyan"),
+        )
+
+        # Collect unique stat names across all selected mods in order, counting
+        # how many selected mods affect each stat.
+        stat_counts: dict[str, int] = {}
+        for mod in selected_mods:
+            parsed = parse_level_stats(mod.get("levelStats"))
+            for stat_name in parsed["stat_names"]:
+                stat_counts[stat_name] = stat_counts.get(stat_name, 0) + 1
+
+        if stat_counts:
+            formatted_stats = [
+                f"{stat} (x{count})" if count > 1 else stat
+                for stat, count in stat_counts.items()
+            ]
+            stats_line = Text.assemble(
+                ("Affected Stats: ", "bold"),
+                (", ".join(formatted_stats), "green"),
+            )
+        else:
+            stats_line = Text.assemble(
+                ("Affected Stats: ", "bold"),
+                ("None", "dim"),
+            )
+
+        return Group(selected_line, stats_line)
+
+    def build_stats_view(self, parsed_stats: dict[str, Any]) -> RenderableType:
+        """Format parsed ``levelStats`` into Rich tables and effect summaries.
+
+        Args:
+            parsed_stats: Dictionary returned by :func:`parse_level_stats`.
+
+        Returns:
+            A Rich renderable containing a per-rank stat table (for numeric
+            stats), an effects section (for augment/narrative lines), or a
+            dimmed placeholder when the mod has no rank stats.
+        """
+        by_stat: dict[str, dict[str, Any]] = parsed_stats["by_stat"]
+        effects: list[dict[str, Any]] = parsed_stats["effects"]
+        max_rank: int = parsed_stats["max_rank"]
+
+        if not by_stat and not effects:
+            return Text("No rank stats available.", style="dim")
+
+        sections: list[RenderableType] = []
+
+        # 1. Numeric stats table: ranks as rows so 10-rank mods stay narrow and readable.
+        if by_stat:
+            sections.append(Rule("Stats by Rank", style="dim"))
+            table = Table(
+                show_header=True, header_style="bold", box=None, pad_edge=False
+            )
+            table.add_column("Rank", style="bold dim", justify="right")
+
+            stat_items = list(by_stat.items())
+            for stat_label, meta in stat_items:
+                header = Text(stat_label, style=_style_for_tags(meta["tags"]))
+                if meta["lower_is_better"]:
+                    header.append(" ↓", style="dim")
+                table.add_column(header, justify="right")
+
+            for rank in range(max_rank + 1):
+                row_cells: list[str] = [f"R{rank}"]
+                for _, meta in stat_items:
+                    val = meta["values"].get(rank)
+                    row_cells.append(
+                        _format_stat_value(val, meta["unit"])
+                        if val is not None
+                        else "—"
+                    )
+                table.add_row(*row_cells)
+
+            sections.append(table)
+
+        # 2. Descriptive / augment / multi-scaling effects grouped across ranks.
+        if effects:
+            if sections:
+                sections.append("")
+            sections.append(Rule("Effects", style="dim"))
+
+            for idx, effect in enumerate(effects):
+                if idx > 0:
+                    sections.append("")
+
+                style = _style_for_tags(effect["tags"])
+                # Display the highest-rank phrasing as the headline description.
+                latest_rank = max(effect["by_rank"])
+                desc_text = Text()
+                if effect["condition"]:
+                    desc_text.append(f"{effect['condition']}: ", style="bold")
+                desc_text.append(effect["by_rank"][latest_rank], style=style)
+                if effect["lower_is_better"]:
+                    desc_text.append(" (lower is better)", style="dim")
+                sections.append(desc_text)
+
+                # If embedded values change across ranks, show a compact rank table.
+                rank_values: dict[int, list[str]] = effect["rank_values"]
+                if rank_values:
+                    ef_table = Table(
+                        show_header=True,
+                        header_style="bold dim",
+                        box=None,
+                        pad_edge=False,
+                    )
+                    ef_table.add_column("Rank", style="bold dim", justify="right")
+                    ef_table.add_column("Scaling")
+                    for rank, tokens in rank_values.items():
+                        ef_table.add_row(f"R{rank}", ", ".join(tokens))
+                    sections.append(ef_table)
+
+        return Group(*sections)
+
     def show_general_info(self, warframe_mod: dict[str, Any]) -> Table:
+        """Build a two-column Rich grid summarizing a mod's core metadata.
+
+        Includes ``Name``, ``Rarity``, ``Type``, ``Polarity``, and
+        ``Description`` rows, omitting any field whose value is ``None``.
+
+        Args:
+            warframe_mod: Dictionary representing a single Warframe mod record.
+
+        Returns:
+            A borderless Rich ``Table`` grid with bold dimmed field labels in
+            the left column and stringified values in the right column.
+        """
+        # `padding=(vertical, horizontal)` sets cell spacing inside the grid:
+        # 0 lines above/below each row (compact rows) and 1 space left/right per
+        # cell to separate the label and value columns (outer edges stay flush
+        # because `Table.grid()` defaults to `pad_edge=False`).
         grid = Table.grid(padding=(0, 1))
         grid.add_column(style="bold dim")
         grid.add_column()
@@ -305,6 +500,7 @@ class WarframeModSearchApp(App[None]):
             ("Type", warframe_mod.get("type")),
             ("Polarity", warframe_mod.get("polarity")),
             ("Description", warframe_mod.get("description")),
+            ("Compatiblity Type", warframe_mod.get("compatName")),
         ]
         for label, value in fields:
             if value is not None:
@@ -395,6 +591,7 @@ class WarframeModSearchApp(App[None]):
         self, event: SelectionList.SelectionHighlighted[int]
     ) -> None:
         """Update ``#detail-view`` whenever the highlighted row changes."""
+        # Update the detail view to show the highlighted record.
         self._show_detail(event.selection.value)
 
     # `SelectionList.SelectionToggled` fires whenever the user checks or
@@ -441,6 +638,8 @@ class WarframeModSearchApp(App[None]):
         state = "[green]selected[/]" if is_selected else "[yellow]deselected[/]"
         name = self._records[record_idx].get("name") or f"Record {record_idx + 1}"
         self.debug(f"Toggled [bold]{name}[/] to {state}")
+        # Re-render `#detail-view` so the Selected Mods count updates immediately.
+        self._show_detail(record_idx)
 
     # Stacking `@on` decorators routes both text edits and dropdown changes to the
     # same handler, which re-evaluates all active filters together in `_apply_filter()`.
@@ -507,12 +706,70 @@ def fetch_all_mods(
     return mods
 
 
-def parse_level_stats(level_stats: list[dict[str, list[str]]] | None) -> dict[str, Any]:
-    """Parse a Warframe mod's ``levelStats`` array into a structured dictionary.
+def _style_for_tags(tags: list[str]) -> str:
+    """Return the first matching Rich color style for a list of Warframe tags."""
+    for tag in tags:
+        if tag in TAG_STYLES:
+            return TAG_STYLES[tag]
+    return ""
 
-    Strips Warframe formatting tags, extracts leading numeric values and
-    percentage flags, and groups the results both by rank and by stat name
-    for reporting.
+
+def _format_stat_value(value: float, unit: str) -> str:
+    """Format a parsed numeric stat with its sign and unit (e.g., ``+15%``, ``x1.1``)."""
+    num = f"{value:g}"
+    if unit == "x":
+        return f"x{num}"
+    sign = "+" if value > 0 else ""
+    return f"{sign}{num}{unit}"
+
+
+def _extract_varying_tokens(
+    rank_texts: dict[int, str],
+) -> dict[int, list[str]]:
+    """Extract only the embedded numeric tokens that change across ranks.
+
+    Args:
+        rank_texts: Mapping of 0-based rank index to cleaned effect text.
+
+    Returns:
+        Mapping of ``rank -> [changed_token, ...]``, or an empty dict if the
+        text is identical across all ranks (or token counts differ).
+    """
+    if len(rank_texts) <= 1:
+        return {}
+
+    tokens_by_rank = {
+        rank: EMBEDDED_NUM_REGEX.findall(text) for rank, text in rank_texts.items()
+    }
+    counts = {len(tokens) for tokens in tokens_by_rank.values()}
+    if len(counts) != 1 or 0 in counts:
+        return {}
+
+    token_count = next(iter(counts))
+    varying_positions = [
+        pos
+        for pos in range(token_count)
+        if len({tokens[pos] for tokens in tokens_by_rank.values()}) > 1
+    ]
+    if not varying_positions:
+        return {}
+
+    return {
+        rank: [tokens[pos] for pos in varying_positions]
+        for rank, tokens in tokens_by_rank.items()
+    }
+
+
+def parse_level_stats(level_stats: list[dict[str, list[str]]] | None) -> dict[str, Any]:
+    """Parse a Warframe mod's ``levelStats`` array into structured stats and effects.
+
+    Handles real WFCD ``Mods.json`` quirks:
+    - Splits multi-stat strings on literal ``\\n``, newlines, and ``<LINE_SEPARATOR>``
+    - Tracks conditional trigger prefixes ending with ``:`` (e.g., ``When Damaged:``)
+    - Captures numeric values with units (``%``, ``m``, ``s``, ``/s``) and ``x`` multipliers
+    - Preserves Warframe tags (``<LOWER_IS_BETTER>``, ``<DT_*_COLOR>``) as metadata
+    - Separates clean numeric progression rows (``by_stat``) from descriptive or
+      multi-scaling augment effects (``effects``), avoiding per-rank key explosion
 
     Args:
         level_stats: Raw ``levelStats`` list from a WFCD mod record, where each
@@ -525,15 +782,21 @@ def parse_level_stats(level_stats: list[dict[str, list[str]]] | None) -> dict[st
             - ``"max_rank"`` (``int``): Highest 0-based rank index
               (``len(level_stats) - 1``), or ``0`` if ``level_stats`` is empty
               or ``None``.
-            - ``"stat_names"`` (``list[str]``): Unique parsed stat names (or
-              cleaned descriptive text) in order of first appearance.
+            - ``"stat_names"`` (``list[str]``): Unique numeric stat labels in
+              order of first appearance.
             - ``"by_rank"`` (``dict[int, list[dict[str, Any]]]``): Maps each
-              0-based rank to its list of parsed stat dicts, each containing
-              ``"stat"`` (``str``), ``"value"`` (``float | None``),
-              ``"is_percent"`` (``bool``), and ``"raw"`` (``str``).
-            - ``"by_stat"`` (``dict[str, dict[int, float | None]]``): Pivoted
-              mapping of each stat name to ``{rank: value}`` across ranks
-              (``value`` is ``None`` for non-numeric descriptive lines).
+              0-based rank to its list of parsed fragment dicts, each containing
+              ``"stat"``, ``"value"``, ``"unit"``, ``"is_percent"``,
+              ``"condition"``, ``"lower_is_better"``, ``"tags"``, ``"text"``,
+              and ``"raw"``.
+            - ``"by_stat"`` (``dict[str, dict[str, Any]]``): Pivoted mapping of
+              each numeric stat label to ``{"unit", "lower_is_better", "tags",
+              "values": {rank: float}}``.
+            - ``"effects"`` (``list[dict[str, Any]]``): Grouped descriptive or
+              multi-scaling effects, each containing ``"template"``,
+              ``"condition"``, ``"lower_is_better"``, ``"tags"``,
+              ``"by_rank"`` (``{rank: text}``), and ``"rank_values"``
+              (``{rank: [varying_tokens]}``).
     """
     if not level_stats:
         return {
@@ -541,51 +804,149 @@ def parse_level_stats(level_stats: list[dict[str, list[str]]] | None) -> dict[st
             "stat_names": [],
             "by_rank": {},
             "by_stat": {},
+            "effects": [],
         }
 
     by_rank: dict[int, list[dict[str, Any]]] = {}
-    by_stat: dict[str, dict[int, float | None]] = {}
 
+    # Pass 1: Split, clean, and parse every fragment for every rank.
     for rank, entry in enumerate(level_stats):
-        raw_lines = entry.get("stats", [])
-        parsed_lines = []
+        parsed_lines: list[dict[str, Any]] = []
 
-        for raw_line in raw_lines:
-            # 1. Strip Warframe formatting tags and normalize whitespace
-            clean_line = TAG_REGEX.sub("", raw_line).strip()
-            clean_line = " ".join(clean_line.split())
+        for raw_line in entry.get("stats", []):
+            # Split on <LINE_SEPARATOR> first so trigger prefixes don't cross sections.
+            for section in raw_line.split("<LINE_SEPARATOR>"):
+                active_condition: str | None = None
 
-            # 2. Extract numeric value, percentage flag, and stat name
-            match = STAT_REGEX.match(clean_line)
-            if match:
-                val_str, pct_flag, stat_name = match.groups()
-                value: float | None = float(val_str)
-                is_percent = pct_flag == "%"
-            else:
-                # Fallback for descriptive/conditional text without a leading number
-                value = None
-                is_percent = False
-                stat_name = clean_line
+                for fragment in SPLIT_LINE_REGEX.split(section):
+                    # Capture Warframe tags before stripping them from display text.
+                    tags = TAG_REGEX.findall(fragment)
+                    lower_is_better = "LOWER_IS_BETTER" in tags
+                    meta_tags = [t for t in tags if t != "LOWER_IS_BETTER"]
 
-            stat_record = {
-                "stat": stat_name,
-                "value": value,
-                "is_percent": is_percent,
-                "raw": raw_line,
-            }
-            parsed_lines.append(stat_record)
+                    clean = " ".join(TAG_REGEX.sub("", fragment).strip().split())
+                    if not clean:
+                        continue
 
-            # 3. Pivot data by stat name across ranks for easy progression reporting
-            by_stat.setdefault(stat_name, {})[rank] = value
+                    # Lines ending with ":" (e.g., "When Damaged:") act as a trigger
+                    # prefix for the stat line(s) immediately following them.
+                    if clean.endswith(":"):
+                        active_condition = clean[:-1].strip()
+                        continue
+
+                    match = STAT_REGEX.match(clean)
+                    if match:
+                        prefix_x, val_str, suffix_unit, stat_name = match.groups()
+                        value: float | None = float(val_str)
+                        unit = (suffix_unit or (prefix_x or "")).lower()
+                    else:
+                        value = None
+                        unit = ""
+                        stat_name = clean
+
+                    parsed_lines.append(
+                        {
+                            "stat": stat_name,
+                            "value": value,
+                            "unit": unit,
+                            "is_percent": unit == "%",
+                            "condition": active_condition,
+                            "lower_is_better": lower_is_better,
+                            "tags": meta_tags,
+                            "text": clean,
+                            "raw": raw_line,
+                        }
+                    )
 
         by_rank[rank] = parsed_lines
 
-    return {
+    # Detect numeric lines whose *label* itself contains numbers that vary across
+    # ranks (e.g., Adaptation's "+5% Resistance ... for 10s" -> "+10% ... for 20s").
+    # Those belong in `effects` rather than creating one `by_stat` key per rank.
+    numeric_label_variants: dict[tuple[str | None, str], set[str]] = {}
+    for parsed_lines in by_rank.values():
+        for rec in parsed_lines:
+            if rec["value"] is not None:
+                tmpl = EMBEDDED_NUM_REGEX.sub("{#}", rec["stat"])
+                numeric_label_variants.setdefault((rec["condition"], tmpl), set()).add(
+                    rec["stat"]
+                )
+
+    varying_numeric_templates = {
+        key for key, variants in numeric_label_variants.items() if len(variants) > 1
+    }
+
+    # Pass 2: Pivot clean numeric stats into `by_stat` and group descriptive or
+    # multi-scaling lines into deduplicated `effects`.
+    by_stat: dict[str, dict[str, Any]] = {}
+    effect_groups: dict[tuple[str | None, str], dict[str, Any]] = {}
+
+    for rank, parsed_lines in by_rank.items():
+        for rec in parsed_lines:
+            stat_tmpl = EMBEDDED_NUM_REGEX.sub("{#}", rec["stat"])
+            is_clean_numeric = (
+                rec["value"] is not None
+                and (rec["condition"], stat_tmpl) not in varying_numeric_templates
+            )
+
+            if is_clean_numeric:
+                label = (
+                    f"{rec['condition']}: {rec['stat']}"
+                    if rec["condition"]
+                    else rec["stat"]
+                )
+                entry_meta = by_stat.setdefault(
+                    label,
+                    {
+                        "unit": rec["unit"],
+                        "lower_is_better": rec["lower_is_better"],
+                        "tags": list(rec["tags"]),
+                        "values": {},
+                    },
+                )
+                entry_meta["values"][rank] = rec["value"]
+                if rec["lower_is_better"]:
+                    entry_meta["lower_is_better"] = True
+                for tag in rec["tags"]:
+                    if tag not in entry_meta["tags"]:
+                        entry_meta["tags"].append(tag)
+            else:
+                text_tmpl = EMBEDDED_NUM_REGEX.sub("{#}", rec["text"])
+                group_key = (rec["condition"], text_tmpl)
+                group = effect_groups.setdefault(
+                    group_key,
+                    {
+                        "template": text_tmpl,
+                        "condition": rec["condition"],
+                        "lower_is_better": rec["lower_is_better"],
+                        "tags": list(rec["tags"]),
+                        "by_rank": {},
+                    },
+                )
+                group["by_rank"][rank] = rec["text"]
+                if rec["lower_is_better"]:
+                    group["lower_is_better"] = True
+                for tag in rec["tags"]:
+                    if tag not in group["tags"]:
+                        group["tags"].append(tag)
+
+    effects = [
+        {**group, "rank_values": _extract_varying_tokens(group["by_rank"])}
+        for group in effect_groups.values()
+    ]
+
+    result = {
         "max_rank": len(level_stats) - 1,
         "stat_names": list(by_stat.keys()),
         "by_rank": by_rank,
         "by_stat": by_stat,
+        "effects": effects,
     }
+
+    # output_file = Path(__file__).with_name("level_stats_output.json")
+    # output_file.write_text(json.dumps(result, indent=2), encoding="utf-8")
+
+    return result
 
 
 if __name__ == "__main__":
