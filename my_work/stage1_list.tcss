@@ -41,10 +41,28 @@ Screen {
     border: round $accent;  /* Rounded border with border_title support */
 }
 
-/* Scrollable JSON detail pane (right half). */
+/* Right column holding `#selected-view` (when visible) above `#detail-view`. */
+#right-pane {
+    width: 2fr;
+    height: 1fr;
+}
+
+/* Selected-mods summary pane: hidden when 0 mods are checked (`display: none`),
+ * revealed directly above `#detail-view` as soon as 1+ mods are selected.
+ */
+#selected-view {
+    display: none;
+    height: auto;            /* Grow to fit selected mods cleanly */
+    max-height: 45%;         /* Scroll internally when many mods are checked */
+    margin-bottom: 1;        /* Gap above `#detail-view` */
+    padding: 0 1;            /* Inner breathing room around the table */
+    border: round $primary;  /* Distinct border color from `#detail-view` */
+}
+
+/* Scrollable JSON detail pane (fills remaining height in `#right-pane`). */
 #detail-view {
     height: 1fr;
-    width: 2fr;
+    width: 1fr;
     padding: 0 1;           /* Inner breathing room around the JSON text */
     border: round $accent;  /* Match #record-list border styling */
 }

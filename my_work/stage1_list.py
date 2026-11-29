@@ -28,14 +28,13 @@ from typing import Any, ClassVar
 
 import requests
 from rich.console import Group, RenderableType
-from rich.json import JSON
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import (
     Footer,
     Header,
@@ -64,6 +63,7 @@ EMBEDDED_NUM_REGEX = re.compile(
 )
 
 # Maps Warframe elemental/damage tags to Rich display styles for the detail panel.
+# These color choices are best guess, so if you want different colors, change them here.
 TAG_STYLES: dict[str, str] = {
     "DT_FIRE_COLOR": "orange1",
     "DT_FREEZE_COLOR": "cyan",
@@ -90,6 +90,7 @@ FormValue = str | int | float | bool
 FormRecord = dict[str, FormValue]
 
 
+# Our main app class
 class WarframeModSearchApp(App[None]):
     """Interactive Textual app to search, filter, and select mod records.
 
@@ -156,6 +157,8 @@ class WarframeModSearchApp(App[None]):
         """
         yield Header(show_clock=True)
 
+        # This is the filter bar at the top that allows us to type in a string to search on or to filter on
+        # the available pulldowns.
         with Horizontal(id="filter-bar"):
             # Text input for live case-insensitive substring filtering by mod name.
             yield Input(
@@ -172,6 +175,7 @@ class WarframeModSearchApp(App[None]):
                 classes="filter-select",
             )
 
+        # Our main window that is broken into a left and right pane.
         with Horizontal(id="workspace"):
             # creates a list of tuples that can be added to the selection list
             # each tuple contains the label to display, the value to store, and whether it's checked
@@ -186,11 +190,19 @@ class WarframeModSearchApp(App[None]):
             selection_list.border_title = f"Items ({len(self._records)}) — 0 selected"
             yield selection_list
 
-            # Right-hand scrollable detail pane displaying the highlighted item's JSON.
-            detail_view = VerticalScroll(id="detail-view")
-            detail_view.border_title = "Details"
-            with detail_view:
-                yield Static(id="detail-json")
+            # Right column: stacks `#selected-view` (shown only when 1+ mods are
+            # checked) directly above `#detail-view` (the highlighted mod).
+            with Vertical(id="right-pane"):
+                selected_view = VerticalScroll(id="selected-view")
+                selected_view.border_title = "Selected Mods"
+                with selected_view:
+                    yield Static(id="selected-content")
+
+                # Scrollable detail pane displaying the highlighted item's info.
+                detail_view = VerticalScroll(id="detail-view")
+                detail_view.border_title = "Details"
+                with detail_view:
+                    yield Static(id="detail-json")
 
         # Scrollable debug message bar at the bottom (right above Footer).
         # Call `self.debug("...")` anywhere in the app to print messages here.
@@ -199,6 +211,26 @@ class WarframeModSearchApp(App[None]):
         yield debug_log
 
         yield Footer()
+
+    # Textual calls `on_mount()` automatically once every widget yielded by
+    # `compose()` has been mounted into the DOM. It is needed because widgets
+    # do not exist yet during `__init__()` (and aren't mounted yet during
+    # `compose()`), so DOM lookups and initial keyboard focus must happen here.
+    def on_mount(self) -> None:
+        """Highlight and focus the first list item once the DOM is mounted."""
+        # Look up the mounted SelectionList by its `#record-list` ID selector;
+        # passing `SelectionList` verifies its type at runtime and in editors.
+        selection_list = self.query_one("#record-list", SelectionList)
+        # Pre-select the first row (0-based index) on startup.
+        selection_list.highlighted = 0
+        # Give the list keyboard focus so Up/Down arrows and Space (to check
+        # items) work immediately without clicking or pressing Tab first.
+        selection_list.focus()
+        # Show the initially highlighted record's JSON in `#detail-view` and
+        # hide `#selected-view` until at least one mod is checked.
+        self._update_selected_view()
+        self._show_detail(self._filtered_indices[0] if self._filtered_indices else None)
+        self.debug(f"Loaded {len(self._records)} records.")
 
     def _record_label(self, index: int, record: FormRecord) -> Text:
         """Build a two-column label (name + type) for one row in ``SelectionList``.
@@ -213,10 +245,12 @@ class WarframeModSearchApp(App[None]):
         """
         # Use the name field of the dictionary if it exists, otherwise use f"Record {index + 1}"
         name = str(record.get("name") or f"Record {index + 1}")
+        # The warframe mod type as a second column next to its name
         mod_type = str(record.get("type") or "")
 
         # Pad (and truncate if needed) the name so the type column aligns across rows.
         col_width = 32
+        # If the screen isn't wide enough to display the full name, truncate it.
         if len(name) > col_width - 1:
             name = name[: col_width - 2] + "…"
 
@@ -247,24 +281,6 @@ class WarframeModSearchApp(App[None]):
             }
         )
         return [(all_label, "ALL"), *((value, value) for value in values)]
-
-    # Textual calls `on_mount()` automatically once every widget yielded by
-    # `compose()` has been mounted into the DOM. It is needed because widgets
-    # do not exist yet during `__init__()` (and aren't mounted yet during
-    # `compose()`), so DOM lookups and initial keyboard focus must happen here.
-    def on_mount(self) -> None:
-        """Highlight and focus the first list item once the DOM is mounted."""
-        # Look up the mounted SelectionList by its `#record-list` ID selector;
-        # passing `SelectionList` verifies its type at runtime and in editors.
-        selection_list = self.query_one("#record-list", SelectionList)
-        # Pre-select the first row (0-based index) on startup.
-        selection_list.highlighted = 0
-        # Give the list keyboard focus so Up/Down arrows and Space (to check
-        # items) work immediately without clicking or pressing Tab first.
-        selection_list.focus()
-        # Show the initially highlighted record's JSON in `#detail-view`.
-        self._show_detail(self._filtered_indices[0] if self._filtered_indices else None)
-        self.debug(f"Loaded {len(self._records)} records.")
 
     def debug(self, message: object) -> None:
         """Write a timestamped debug message to the bottom ``#debug-log`` bar.
@@ -323,40 +339,66 @@ class WarframeModSearchApp(App[None]):
         detail_view.border_title = f"Details — {name}"
         general_info = self.show_general_info(record)
         parsed_stats = parse_level_stats(record.get("levelStats"))
-        selected_summary = self.build_selected_mods_view(self.selected_records)
+        breakdown_table = self.build_mods_breakdown_table(
+            [(record, parsed_stats)], show_mod_column=False
+        )
         detail_json.update(
             Group(
-                selected_summary,
-                "",
                 general_info,
                 "",
-                JSON.from_data(parsed_stats),
+                Rule("Stat Breakdown", style="dim"),
+                breakdown_table,
             )
         )
         detail_view.scroll_home(animate=False)
+
+    def _update_selected_view(self) -> None:
+        """Show and refresh ``#selected-view`` when 1+ mods are checked, else hide it."""
+        selected_view = self.query_one("#selected-view", VerticalScroll)
+        selected_mods = self.selected_records
+        # If no mods selected, make the view disappear
+        if not selected_mods:
+            selected_view.display = False
+            # Nothing to view in that panel, so just stop here
+            return
+
+        # Update the title of the panel to inclusde the mod select count
+        selected_view.border_title = f"Selected Mods ({len(selected_mods)})"
+        self.query_one("#selected-content", Static).update(
+            self.build_selected_mods_view(selected_mods)
+        )
+        # We got one or more mods selected, so make the view visible.
+        selected_view.display = True
 
     def build_selected_mods_view(
         self, selected_mods: list[FormRecord]
     ) -> RenderableType:
         """Build a Rich renderable summarizing the currently selected mods.
 
-        Displays the names of all checked mods along with a deduplicated summary
-        of the stat names affected by the combination (highlighting when
-        multiple selected mods affect the same stat).
+        Displays the names of all checked mods, a deduplicated summary of the
+        affected stat names (highlighting overlaps with ``(xN)``), and a
+        breakdown table listing each selected mod, its rank range, each
+        affected stat/effect, and the stat change at every rank.
 
         Args:
             selected_mods: List of checked mod dictionaries from
                 ``self.selected_records``.
 
         Returns:
-            A Rich renderable displaying the selected mod names and affected
-            stat names, or a dimmed ``None`` placeholder when no mods are
-            selected.
+            A Rich renderable displaying the selected mod names, affected stat
+            summary, and per-mod rank breakdown table, or a dimmed ``None``
+            placeholder when no mods are selected.
         """
         if not selected_mods:
             return Text.assemble(("Selected Mods: ", "bold"), ("None", "dim"))
 
-        selected_names = [str(mod.get("name") or "Unnamed") for mod in selected_mods]
+        # Parse each selected mod's levelStats once and reuse for both the
+        # affected-stats summary and the per-mod breakdown table.
+        parsed_mods = [
+            (mod, parse_level_stats(mod.get("levelStats"))) for mod in selected_mods
+        ]
+
+        selected_names = [str(mod.get("name") or "Unnamed") for mod, _ in parsed_mods]
         selected_line = Text.assemble(
             ("Selected Mods: ", "bold"),
             (", ".join(selected_names), "cyan"),
@@ -365,8 +407,7 @@ class WarframeModSearchApp(App[None]):
         # Collect unique stat names across all selected mods in order, counting
         # how many selected mods affect each stat.
         stat_counts: dict[str, int] = {}
-        for mod in selected_mods:
-            parsed = parse_level_stats(mod.get("levelStats"))
+        for _, parsed in parsed_mods:
             for stat_name in parsed["stat_names"]:
                 stat_counts[stat_name] = stat_counts.get(stat_name, 0) + 1
 
@@ -385,7 +426,137 @@ class WarframeModSearchApp(App[None]):
                 ("None", "dim"),
             )
 
-        return Group(selected_line, stats_line)
+        table = self.build_mods_breakdown_table(parsed_mods, show_mod_column=True)
+
+        return Group(
+            selected_line,
+            stats_line,
+            "",
+            Rule("Selected Mods Breakdown", style="dim"),
+            table,
+        )
+
+    def build_mods_breakdown_table(
+        self,
+        parsed_mods: list[tuple[FormRecord, dict[str, Any]]],
+        *,
+        show_mod_column: bool = True,
+    ) -> Table:
+        """Build a Rich breakdown table for one or more parsed mods.
+
+        Shared by ``build_selected_mods_view()`` (multiple checked mods, with
+        the ``Mod`` column shown) and ``_show_detail()`` (the single
+        highlighted mod, with ``show_mod_column=False`` since the mod name is
+        already in the panel title and metadata grid).
+
+        Args:
+            parsed_mods: List of ``(mod_record, parsed_level_stats)`` pairs
+                where ``parsed_level_stats`` comes from
+                :func:`parse_level_stats`.
+            show_mod_column: When ``True``, includes a leading ``Mod`` column;
+                set to ``False`` for a single-mod breakdown view.
+
+        Returns:
+            A Rich ``Table`` listing each mod's applicable rank range, affected
+            stat/effect names, and per-rank stat changes.
+        """
+        table = Table(
+            show_header=True,
+            header_style="bold",
+            box=None,
+            pad_edge=False,
+            expand=True,
+        )
+        if show_mod_column:
+            table.add_column("Mod", style="bold cyan", no_wrap=True)
+        table.add_column("Ranks", style="dim", no_wrap=True)
+        table.add_column("Stat", no_wrap=False)
+        table.add_column("Stat Change by Rank", ratio=2)
+
+        for mod_idx, (mod, parsed) in enumerate(parsed_mods):
+            mod_name = str(mod.get("name") or "Unnamed")
+            has_ranks = bool(parsed["by_rank"])
+            max_rank: int = parsed["max_rank"]
+            ranks_label = (
+                f"R0–R{max_rank}"
+                if has_ranks and max_rank > 0
+                else ("R0" if has_ranks else "—")
+            )
+
+            by_stat: dict[str, dict[str, Any]] = parsed["by_stat"]
+            effects: list[dict[str, Any]] = parsed["effects"]
+
+            mod_rows: list[tuple[Text, Text]] = []
+
+            # 1. Numeric stats affected by this mod across each of its ranks.
+            for stat_label, meta in by_stat.items():
+                stat_cell = Text(stat_label, style=_style_for_tags(meta["tags"]))
+                if meta["lower_is_better"]:
+                    stat_cell.append(" ↓", style="dim")
+
+                changes_cell = Text()
+                for rank in range(max_rank + 1):
+                    if rank > 0:
+                        changes_cell.append(", ", style="dim")
+                    changes_cell.append(f"R{rank}: ", style="dim")
+                    val = meta["values"].get(rank)
+                    if val is None:
+                        changes_cell.append("—", style="dim")
+                    else:
+                        formatted = _format_stat_value(val, meta["unit"])
+                        val_style = (
+                            "yellow" if val < 0 and not meta["lower_is_better"] else ""
+                        )
+                        changes_cell.append(formatted, style=val_style)
+
+                mod_rows.append((stat_cell, changes_cell))
+
+            # 2. Descriptive or multi-scaling effects (e.g., augment mods).
+            for effect in effects:
+                effect_style = _style_for_tags(effect["tags"])
+                stat_cell = Text(
+                    effect["condition"] or "Effect",
+                    style=effect_style or "italic",
+                )
+                rank_values: dict[int, list[str]] = effect["rank_values"]
+                changes_cell = Text()
+                if rank_values:
+                    for pos, (rank, tokens) in enumerate(rank_values.items()):
+                        if pos > 0:
+                            changes_cell.append(", ", style="dim")
+                        changes_cell.append(f"R{rank}: ", style="dim")
+                        changes_cell.append(" / ".join(tokens), style=effect_style)
+                else:
+                    latest_rank = max(effect["by_rank"])
+                    changes_cell.append(
+                        effect["by_rank"][latest_rank], style=effect_style
+                    )
+                mod_rows.append((stat_cell, changes_cell))
+
+            # 3. Fallback row if the mod has no parsed stats or effects.
+            if not mod_rows:
+                mod_rows.append(
+                    (Text("—", style="dim"), Text("No rank stats", style="dim"))
+                )
+
+            is_last_mod = mod_idx == len(parsed_mods) - 1
+            for row_idx, (stat_cell, changes_cell) in enumerate(mod_rows):
+                row_values: list[str | Text] = []
+                if show_mod_column:
+                    row_values.append(mod_name if row_idx == 0 else "")
+                row_values.extend(
+                    [
+                        ranks_label if row_idx == 0 else "",
+                        stat_cell,
+                        changes_cell,
+                    ]
+                )
+                table.add_row(
+                    *row_values,
+                    end_section=(not is_last_mod and row_idx == len(mod_rows) - 1),
+                )
+
+        return table
 
     def build_stats_view(self, parsed_stats: dict[str, Any]) -> RenderableType:
         """Format parsed ``levelStats`` into Rich tables and effect summaries.
@@ -638,8 +809,8 @@ class WarframeModSearchApp(App[None]):
         state = "[green]selected[/]" if is_selected else "[yellow]deselected[/]"
         name = self._records[record_idx].get("name") or f"Record {record_idx + 1}"
         self.debug(f"Toggled [bold]{name}[/] to {state}")
-        # Re-render `#detail-view` so the Selected Mods count updates immediately.
-        self._show_detail(record_idx)
+        # Update the dedicated `#selected-view` pane (shows when 1+ mods checked).
+        self._update_selected_view()
 
     # Stacking `@on` decorators routes both text edits and dropdown changes to the
     # same handler, which re-evaluates all active filters together in `_apply_filter()`.
@@ -820,6 +991,7 @@ def parse_level_stats(level_stats: list[dict[str, list[str]]] | None) -> dict[st
 
                 for fragment in SPLIT_LINE_REGEX.split(section):
                     # Capture Warframe tags before stripping them from display text.
+                    # We plan on using the tags to give the stat names a meaningful color.
                     tags = TAG_REGEX.findall(fragment)
                     lower_is_better = "LOWER_IS_BETTER" in tags
                     meta_tags = [t for t in tags if t != "LOWER_IS_BETTER"]
