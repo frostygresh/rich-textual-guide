@@ -290,7 +290,9 @@ class WarframeModSearchApp(App[None]):
         values = sorted(unique_values)
         # Textual's `Select` expects a list of `(display_label, option_value)`
         # 2-tuples. Start with the catch-all option, then append each value.
+        # Initialize options with the ALL option first
         options: list[tuple[str, str]] = [(all_label, "ALL")]
+        # Add each unique value to the options list
         for value in values:
             options.append((value, value))
         return options
