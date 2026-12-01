@@ -247,3 +247,6 @@ Now Pass 2 visits every parsed fragment from Pass 1 and puts it in the right buc
 | `"by_rank"` | Every cleaned/parsed fragment grouped by rank (`0`, `1`, `2`, ...) | Used internally during parsing and to check whether a mod has any rank data at all |
 | `"by_stat"` | Clean numeric stats pivoted into `stat -> {unit, lower_is_better, tags, values: {rank: float}}` | Renders each numeric stat row (`R0: +15%, R1: +30%, ...`) in `build_mods_breakdown_table()` |
 | `"effects"` | Grouped descriptive or multi-scaling effects with `condition`, `by_rank`, and `rank_values` | Renders augment/conditional effect rows (`R0: +5% / 10s, R1: +10% / 20s`) in `build_mods_breakdown_table()` |
+
+> [!TIP]
+> For a concrete, rank-by-rank trace of a real multi-scaling Aura mod through `parse_level_stats()` and `build_mods_breakdown_table()`, see [`growing_power_level_stats_README.md`](./growing_power_level_stats_README.md).

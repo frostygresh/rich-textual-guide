@@ -20,12 +20,14 @@ Run with:
 
 from __future__ import annotations
 
+# Standard modules
 import json
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
+# Modules needing to be installed via pip
 import requests
 from rich.console import Group, RenderableType
 from rich.rule import Rule
@@ -64,6 +66,7 @@ EMBEDDED_NUM_REGEX = re.compile(
 
 # Maps Warframe elemental/damage tags to Rich display styles for the detail panel.
 # These color choices are best guess, so if you want different colors, change them here.
+# https://rich.readthedocs.io/en/stable/appendix/colors.html
 TAG_STYLES: dict[str, str] = {
     "DT_FIRE_COLOR": "orange1",
     "DT_FREEZE_COLOR": "cyan",
